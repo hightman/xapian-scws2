@@ -1,0 +1,841 @@
+--- a/configure.ac
++++ b/configure.ac
+@@ -2,7 +2,7 @@
+ 
+ dnl NB When updating the version for a release, update LIBRARY_VERSION_INFO
+ dnl below too.
+-AC_INIT([xapian-core], [2.1.0], [https://xapian.org/bugs])
++AC_INIT([xapian-scws2], [2.1.0], [https://xapian.org/bugs])
+ dnl See HACKING document for details of the reasons for required versions.
+ AC_PREREQ([2.64])
+ dnl Extract from the libtool info manual:
+@@ -1048,6 +1048,58 @@
+ if test "$win32_need_lws2_32" = 1 ; then
+   LIBS="$LIBS -lws2_32"
+ fi
++dnl Optional SCWS2 default tokenizer for Han text.
++AC_ARG_WITH([scws2],
++  [AS_HELP_STRING([--with-scws2@<:@=PREFIX@:>@], [enable SCWS2 (pkg-config or PREFIX, default /usr/local/scws2)])],
++  [], [with_scws2=no])
++AC_ARG_WITH([scws2-dict],
++  [AS_HELP_STRING([--with-scws2-dict=FILE], [default XDB2 dictionary (SCWS2_PREFIX/etc/dict.xdb)])])
++if test "x$with_scws2" != xno; then
++  scws2_prefix=$with_scws2
++  scws2_pc_path=$PKG_CONFIG_PATH
++  if test "x$with_scws2" != xyes; then
++    scws2_pc_path="$with_scws2/lib/pkgconfig:$with_scws2/share/pkgconfig${PKG_CONFIG_PATH+:$PKG_CONFIG_PATH}"
++  fi
++  SCWS2_CFLAGS=
++  SCWS2_LIBS=
++  if test -n "$PKG_CONFIG"; then
++    if test "x$with_scws2" = xyes || test -f "$with_scws2/lib/pkgconfig/scws2.pc" || test -f "$with_scws2/share/pkgconfig/scws2.pc"; then
++      if PKG_CONFIG_PATH="$scws2_pc_path" $PKG_CONFIG --exists scws2; then
++        SCWS2_CFLAGS=`PKG_CONFIG_PATH="$scws2_pc_path" $PKG_CONFIG --cflags scws2`
++        SCWS2_LIBS=`PKG_CONFIG_PATH="$scws2_pc_path" $PKG_CONFIG --libs scws2`
++        scws2_prefix=`PKG_CONFIG_PATH="$scws2_pc_path" $PKG_CONFIG --variable=prefix scws2`
++        scws2_libdir=`PKG_CONFIG_PATH="$scws2_pc_path" $PKG_CONFIG --variable=libdir scws2`
++      fi
++    fi
++  fi
++  if test -z "$SCWS2_LIBS"; then
++    AS_IF([test "x$scws2_prefix" = xyes], [scws2_prefix=/usr/local/scws2])
++    scws2_libdir="$scws2_prefix/lib"
++    SCWS2_CFLAGS="-I$scws2_prefix/include"
++    SCWS2_LIBS="-L$scws2_libdir -lscws2"
++  fi
++  CPPFLAGS="$CPPFLAGS $SCWS2_CFLAGS"
++  LIBS="$SCWS2_LIBS -Wl,-rpath,$scws2_libdir $LIBS"
++  AC_MSG_CHECKING([for the SCWS2 search API and version header])
++  AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <scws2.h>]], [[
++    const char* version = SCWS2_VERSION;
++    scws2_t ctx = scws2_new();
++    scws2_set_dict(ctx, "", SCWS2_DICT_MEMORY);
++    scws2_result_t result = scws2_segment(ctx, "", 0, SCWS2_SEARCH);
++    const scws2_token_t* token = scws2_result_next(result);
++    if (token && token->kind == SCWS2_PRIMARY) (void)token->char_offset;
++    (void)scws2_result_count(result);
++    (void)scws2_error_code(ctx); (void)scws2_strerror(ctx);
++    scws2_result_free(result); scws2_free(ctx); (void)version;
++  ]])], [AC_MSG_RESULT([yes])],
++  [AC_MSG_FAILURE([SCWS2 headers (including scws2_version.h) and library are missing or incompatible; check --with-scws2=PREFIX or PKG_CONFIG_PATH])])
++  AC_DEFINE([HAVE_SCWS2], [1], [Define to enable SCWS2 for Han text])
++  AS_IF([test -z "$with_scws2_dict"], [with_scws2_dict="$scws2_prefix/etc/dict.xdb"])
++  AS_CASE([$with_scws2_dict], [/*], [], [AC_MSG_ERROR([--with-scws2-dict must be an absolute file path])])
++  AC_DEFINE_UNQUOTED([SCWS2_DEFAULT_DICT], ["$with_scws2_dict"], [Default SCWS2 XDB2 dictionary])
++  AC_MSG_NOTICE([SCWS2 prefix: $scws2_prefix; default dictionary: $with_scws2_dict])
++fi
++
+ XAPIAN_LIBS=$LIBS
+ LIBS=$save_LIBS
+ 
+@@ -1640,7 +1692,7 @@
+ [REVISION=`echo "$VERSION"|$SED 's/.*\.//;s/_.*$//'`]
+ 
+ dnl Convert the libs in $XAPIAN_LIBS to a CMake list.
+-XAPIAN_CMAKE_LIBS=`echo " $XAPIAN_LIBS" | $SED 's/ -l/;/g;s/ //g'`
++XAPIAN_CMAKE_LIBS=`echo " $XAPIAN_LIBS" | $SED 's/ -l/;/g;s/ /;/g'`
+ AC_SUBST([XAPIAN_CMAKE_LIBS])
+ 
+ XAPIAN_CMAKE_SHARED=
+--- a/include/xapian/queryparser.h
++++ b/include/xapian/queryparser.h
+@@ -819,6 +819,23 @@
+ 
+     /// Destructor.
+     ~QueryParser();
++
++    /** Load an XDB2 dictionary for SCWS2; NULL loads the configured default.
++     *  A successful load replaces the context. Failure preserves the old one.
++     *  Throws FeatureUnavailableError if built without SCWS2 support.
++     */
++    void load_scws2(const char* path = nullptr, bool memory = false);
++
++    /** Take ownership of a scws2_t, passed as void* to avoid a public dependency.
++     *  NULL restores lazy initialization with the default dictionary.
++     *  The same context must not be owned by two objects or used concurrently.
++     */
++    void set_scws2(void* handle);
++
++    /** Borrow the context, lazily loading the default dictionary if necessary.
++     *  The pointer remains owned by this object. Copies share the internals.
++     */
++    void* get_scws2();
+ 
+     /** Set the stemmer.
+      *
+--- a/include/xapian/termgenerator.h
++++ b/include/xapian/termgenerator.h
+@@ -71,6 +71,23 @@
+     /// Destructor.
+     ~TermGenerator();
+ 
++    /** Load an XDB2 dictionary for SCWS2; NULL loads the configured default.
++     *  A successful load replaces the context. Failure preserves the old one.
++     *  Throws FeatureUnavailableError if built without SCWS2 support.
++     */
++    void load_scws2(const char* path = nullptr, bool memory = false);
++
++    /** Take ownership of a scws2_t, passed as void* to avoid a public dependency.
++     *  NULL restores lazy initialization with the default dictionary.
++     *  The same context must not be owned by two objects or used concurrently.
++     */
++    void set_scws2(void* handle);
++
++    /** Borrow the context, lazily loading the default dictionary if necessary.
++     *  The pointer remains owned by this object. Copies share the internals.
++     */
++    void* get_scws2();
++
+     /// Set the Xapian::Stem object to be used for generating stemmed terms.
+     void set_stemmer(const Xapian::Stem & stemmer);
+ 
+--- a/queryparser/Makefile.mk
++++ b/queryparser/Makefile.mk
+@@ -5,6 +5,7 @@
+ endif
+ 
+ noinst_HEADERS +=\
++	queryparser/scws2-tokenizer.h\
+ 	queryparser/queryparser_internal.h\
+ 	queryparser/queryparser_token.h\
+ 	queryparser/termgenerator_internal.h\
+--- /dev/null
++++ b/queryparser/scws2-tokenizer.h
+@@ -0,0 +1,76 @@
++/** @file
++ * @brief SCWS2 ownership and search tokenization (GPL-2.0-or-later).
++ */
++#ifndef XAPIAN_SCWS2_TOKENIZER_H
++#define XAPIAN_SCWS2_TOKENIZER_H
++#ifdef HAVE_SCWS2
++#include <scws2.h>
++#include "xapian/error.h"
++#include "xapian/unicode.h"
++#include <memory>
++#include <string>
++#include <vector>
++
++// Han only: do not route Japanese kana, Hangul or Thai through SCWS2.
++inline bool scws2_is_han(unsigned c) {
++    return c == 0x3007 || (c >= 0x3400 && c <= 0x4dbf) ||
++           (c >= 0x4e00 && c <= 0x9fff) ||
++           (c >= 0xf900 && c <= 0xfaff) ||
++           (c >= 0x20000 && c <= 0x2fa1f) ||
++           (c >= 0x30000 && c <= 0x3347f);
++}
++
++// Per-call bridge to the index action. Supplement postings can reuse an
++// accepted primary's position without changing the global position counter.
++struct Scws2IndexPosition {
++    const Xapian::termpos* current;
++    Xapian::termpos posting = 0;
++    bool secondary = false;
++};
++
++class Scws2Tokenizer {
++    scws2_t ctx = nullptr;
++    static void fail(scws2_t c) {
++        auto code = scws2_error_code(c);
++        if (code == SCWS2_ENOMEM) throw std::bad_alloc();
++        std::string msg = "SCWS2: ";
++        msg += scws2_strerror(c);
++        if (code == SCWS2_EIO) throw Xapian::DatabaseOpeningError(msg);
++        throw Xapian::InvalidArgumentError(msg);
++    }
++  public:
++    Scws2Tokenizer() = default;
++    Scws2Tokenizer(const Scws2Tokenizer&) = delete;
++    Scws2Tokenizer& operator=(const Scws2Tokenizer&) = delete;
++    ~Scws2Tokenizer() { scws2_free(ctx); }
++    void load(const char* path, bool memory) {
++        std::unique_ptr<struct scws2, decltype(&scws2_free)> fresh(scws2_new(), scws2_free);
++        if (!fresh) throw std::bad_alloc();
++        if (scws2_set_dict(fresh.get(), path ? path : SCWS2_DEFAULT_DICT,
++                          memory ? SCWS2_DICT_MEMORY : 0) != SCWS2_OK) fail(fresh.get());
++        scws2_free(ctx);
++        ctx = fresh.release();
++    }
++    scws2_t get() {
++        if (!ctx) load(nullptr, false);
++        return ctx;
++    }
++    void set(void* handle) {
++        auto next = static_cast<scws2_t>(handle);
++        if (next == ctx) return;
++        scws2_free(ctx);
++        ctx = next;
++    }
++    std::vector<scws2_token_t> segment(const std::string& text) {
++        auto c = get();
++        std::unique_ptr<struct scws2_result, decltype(&scws2_result_free)>
++            result(scws2_segment(c, text.data(), text.size(), SCWS2_SEARCH), scws2_result_free);
++        if (!result) fail(c);
++        std::vector<scws2_token_t> tokens;
++        tokens.reserve(scws2_result_count(result.get()));
++        while (auto t = scws2_result_next(result.get())) tokens.push_back(*t);
++        return tokens;
++    }
++};
++#endif
++#endif
+--- a/queryparser/queryparser_internal.h
++++ b/queryparser/queryparser_internal.h
+@@ -72,6 +72,8 @@
+     }
+ };
+ 
++#include "scws2-tokenizer.h"
++
+ namespace Xapian {
+ 
+ class Utf8Iterator;
+@@ -90,6 +92,9 @@
+ class QueryParser::Internal : public Xapian::Internal::intrusive_base {
+     friend class QueryParser;
+     friend class ::State;
++#ifdef HAVE_SCWS2
++    Scws2Tokenizer scws2;
++#endif
+     Stem stemmer;
+     stem_strategy stem_action = STEM_SOME;
+     Xapian::Internal::opt_intrusive_ptr<const Stopper> stopper;
+--- a/queryparser/termgenerator_internal.h
++++ b/queryparser/termgenerator_internal.h
+@@ -28,12 +28,17 @@
+ #include <xapian/queryparser.h> // For Xapian::Stopper
+ #include <xapian/stem.h>
+ 
++#include "scws2-tokenizer.h"
++
+ namespace Xapian {
+ 
+ class Stopper;
+ 
+ class TermGenerator::Internal : public Xapian::Internal::intrusive_base {
+     friend class TermGenerator;
++#ifdef HAVE_SCWS2
++    Scws2Tokenizer scws2;
++#endif
+     Stem stemmer;
+     stem_strategy strategy = STEM_SOME;
+     Xapian::Internal::opt_intrusive_ptr<const Stopper> stopper;
+--- a/queryparser/queryparser.cc
++++ b/queryparser/queryparser.cc
+@@ -262,3 +262,36 @@
+     // FIXME : describe better!
+     return "Xapian::QueryParser()";
+ }
++
++
++void
++QueryParser::load_scws2(const char* path, bool memory)
++{
++#ifdef HAVE_SCWS2
++    internal->scws2.load(path, memory);
++#else
++    (void)path; (void)memory;
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
++
++void
++QueryParser::set_scws2(void* handle)
++{
++#ifdef HAVE_SCWS2
++    internal->scws2.set(handle);
++#else
++    (void)handle;
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
++
++void*
++QueryParser::get_scws2()
++{
++#ifdef HAVE_SCWS2
++    return internal->scws2.get();
++#else
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
+--- a/queryparser/termgenerator.cc
++++ b/queryparser/termgenerator.cc
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include <config.h>
++#include "xapian/error.h"
+ 
+ #include <xapian/termgenerator.h>
+ #include <xapian/types.h>
+@@ -159,3 +160,36 @@
+     s += ")";
+     return s;
+ }
++
++
++void
++TermGenerator::load_scws2(const char* path, bool memory)
++{
++#ifdef HAVE_SCWS2
++    internal->scws2.load(path, memory);
++#else
++    (void)path; (void)memory;
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
++
++void
++TermGenerator::set_scws2(void* handle)
++{
++#ifdef HAVE_SCWS2
++    internal->scws2.set(handle);
++#else
++    (void)handle;
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
++
++void*
++TermGenerator::get_scws2()
++{
++#ifdef HAVE_SCWS2
++    return internal->scws2.get();
++#else
++    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
++#endif
++}
+--- a/queryparser/queryparser.lemony
++++ b/queryparser/queryparser.lemony
+@@ -39,6 +39,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <functional>
+ #include <limits>
+ #include <list>
+ #include <string>
+@@ -145,6 +146,10 @@
+     termpos pos;
+     Query query;
+     unsigned edit_distance;
++    bool unbroken = false;
++#ifdef HAVE_SCWS2
++    vector<scws2_token_t> scws_tokens;
++#endif
+ 
+     Term(const string &name_, termpos pos_)
+         : name(name_), stem(QueryParser::STEM_NONE), pos(pos_) { }
+@@ -238,6 +243,13 @@
+         }
+     }
+ 
++#ifdef HAVE_SCWS2
++    Scws2Tokenizer& scws_tokenizer() { return qpi->scws2; }
++    bool use_scws2() const {
++        return !(flags & (QueryParser::FLAG_NGRAMS | QueryParser::FLAG_WORD_BREAKS))
++               && !is_ngram_enabled();
++    }
++#endif
+     string stem_term(const string &term) {
+         return qpi->stemmer(term);
+     }
+@@ -592,6 +604,59 @@
+ Query *
+ Term::as_unbroken_query() const
+ {
++#ifdef HAVE_SCWS2
++    if (state->use_scws2() && scws2_is_han(*Utf8Iterator(name))) {
++        const auto& tokens = scws_tokens;
++        vector<Query> primary, extra;
++        termpos position = pos;
++        for (const auto& token : tokens) {
++            string word = name.substr(token.offset, token.length);
++            Term t(state, word, field_info, word, QueryParser::STEM_NONE, position);
++            if (token.kind == SCWS2_PRIMARY) {
++                ++position;
++                if (!state->is_stopword(&t)) primary.push_back(t.get_query_with_auto_synonyms());
++            } else {
++                extra.push_back(t.get_query());
++            }
++        }
++        Query q(state->default_op(), primary.begin(), primary.end());
++        // A search-only term can cover several primary tokens, including an
++        // unknown-character path. Accept complete alternative coverings, not
++        // arbitrary overlapping words. Bound work for ambiguous long inputs.
++        vector<Query> alternatives{q};
++        const string original = q.serialise();
++        vector<Query> path;
++        size_t budget = 4096;
++        if (!extra.empty() && tokens.size() <= 256) {
++            function<void(size_t, bool)> visit = [&](size_t offset, bool expanded) {
++                if (!budget || alternatives.size() >= 64 || path.size() >= 128) return;
++                --budget;
++                if (offset == name.size()) {
++                    Query alternative(Query::OP_AND, path.begin(), path.end());
++                    if (expanded && alternative.serialise() != original) alternatives.push_back(alternative);
++                    return;
++                }
++                for (const auto& token : tokens) {
++                    if (token.offset != offset) continue;
++                    string word = name.substr(token.offset, token.length);
++                    Term t(state, word, field_info, word, QueryParser::STEM_NONE, pos);
++                    bool stop = token.kind == SCWS2_PRIMARY && state->is_stopword(&t);
++                    if (!stop) path.push_back(t.get_query_with_auto_synonyms());
++                    visit(offset + token.length, expanded || token.kind != SCWS2_PRIMARY);
++                    if (!stop) path.pop_back();
++                }
++            };
++            visit(0, false);
++        }
++        if (alternatives.size() > 1)
++            q = Query(Query::OP_SYNONYM, alternatives.begin(), alternatives.end());
++        // Supplements may improve ranking, never impose extra requirements.
++        if (!primary.empty() && !extra.empty())
++            q = Query(Query::OP_AND_MAYBE, q, Query(Query::OP_OR, extra.begin(), extra.end()));
++        delete this;
++        return new Query(q);
++    }
++#endif
+     const auto& prefixes = field_info->prefixes;
+     Query *q;
+     vector<Query> prefix_subqs;
+@@ -939,6 +1004,22 @@
+     }
+     was_acronym = !term.empty();
+ 
++#ifdef HAVE_SCWS2
++    bool use_scws = !(flags & (FLAG_NGRAMS | FLAG_WORD_BREAKS)) && !is_ngram_enabled();
++    bool han_pattern = false;
++    if (use_scws && term.empty() && scws2_is_han(*it)) {
++        auto next = it;
++        while (next != end && scws2_is_han(*next)) ++next;
++        han_pattern = next != end &&
++            (is_extended_wildcard(*next, flags) || (*next == '~' && (flags & FLAG_FUZZY)));
++        if (!han_pattern) {
++            const char* start = it.raw();
++            while (it != next) { ++char_count; ++it; }
++            needs_word_break = true;
++            return string(start, it.raw() - start);
++        }
++    }
++#endif
+     if (try_word_break && term.empty() && is_unbroken_script(*it)) {
+         const char* start = it.raw();
+         char_count = get_unbroken(it);
+@@ -957,6 +1038,9 @@
+         char_count = 1;
+         while (++it != end) {
+             if (try_word_break && is_unbroken_script(*it)) break;
++#ifdef HAVE_SCWS2
++            if (use_scws && !han_pattern && scws2_is_han(*it)) break;
++#endif
+             unsigned ch = *it;
+             if (is_extended_wildcard(ch, flags)) {
+                 if (first_wildcard == term.npos) {
+@@ -1636,6 +1720,26 @@
+             }
+ 
+             if (needs_word_break) {
++#ifdef HAVE_SCWS2
++                if (state.use_scws2() && scws2_is_han(*Utf8Iterator(term))) {
++                    try {
++                        term_obj->scws_tokens = scws2.segment(term);
++                    } catch (...) {
++                        delete term_obj;
++                        throw;
++                    }
++                    size_t count = 0;
++                    for (const auto& token : term_obj->scws_tokens)
++                        if (token.kind == SCWS2_PRIMARY) ++count;
++                    if (count > 1) {
++                        if (count - 1 > numeric_limits<termpos>::max() - term_pos) {
++                            delete term_obj;
++                            throw Xapian::RangeError("SCWS2 query position limit exceeded");
++                        }
++                        term_pos += count - 1;
++                    }
++                }
++#endif
+                 Parse(&parser, UNBROKEN_WORDS, term_obj, &state);
+                 // Drop out of IN_GROUP mode.
+                 if (mode == IN_GROUP || mode == IN_GROUP2)
+@@ -2090,6 +2194,10 @@
+ 
+     /// Add an unstemmed Term object to this Terms object.
+     void add_positional_term(Term * term) {
++        if (term->unbroken) {
++            term->as_positional_unbroken(this);
++            return;
++        }
+         const auto& term_prefixes = term->field_info->prefixes;
+         if (terms.empty()) {
+             prefixes = &term_prefixes;
+@@ -2176,6 +2284,20 @@
+ void
+ Term::as_positional_unbroken(Terms* terms) const
+ {
++#ifdef HAVE_SCWS2
++    if (state->use_scws2() && scws2_is_han(*Utf8Iterator(name))) {
++        const auto& tokens = scws_tokens;
++        termpos position = pos;
++        for (const auto& token : tokens) {
++            if (token.kind != SCWS2_PRIMARY) continue;
++            string word = name.substr(token.offset, token.length);
++            terms->add_positional_term(new Term(state, word, field_info, word,
++                                                QueryParser::STEM_NONE, position++));
++        }
++        delete this;
++        return;
++    }
++#endif
+ #ifdef USE_ICU
+     if (state->flags & QueryParser::FLAG_WORD_BREAKS) {
+         for (WordIterator tk(name); tk != WordIterator(); ++tk) {
+@@ -2664,13 +2786,19 @@
+     P->set_empty_ok();
+ }
+ 
++// Expand unbroken spans into primary words in explicit positional operators.
++%type positional_term {Term *}
++%destructor positional_term { delete $$; }
++positional_term(T) ::= TERM(T).
++positional_term(T) ::= UNBROKEN_WORDS(T). { T->unbroken = true; }
++
+ // near_expr - 2 or more terms with NEAR in between.  There must be at least 2
+ // terms in order for there to be any NEAR operators!
+ 
+ %type near_expr {Terms *}
+ %destructor near_expr { delete $$; }
+ 
+-near_expr(P) ::= TERM(T) NEAR(N) TERM(U). {
++near_expr(P) ::= positional_term(T) NEAR(N) positional_term(U). {
+     P = Terms::create(state);
+     P->add_positional_term(T);
+     P->add_positional_term(U);
+@@ -2680,7 +2808,7 @@
+     }
+ }
+ 
+-near_expr(P) ::= near_expr(P) NEAR(N) TERM(T). {
++near_expr(P) ::= near_expr(P) NEAR(N) positional_term(T). {
+     P->add_positional_term(T);
+     if (N) {
+         P->adjust_window(N->get_termpos());
+@@ -2694,7 +2822,7 @@
+ %type adj_expr {Terms *}
+ %destructor adj_expr { delete $$; }
+ 
+-adj_expr(P) ::= TERM(T) ADJ(N) TERM(U). {
++adj_expr(P) ::= positional_term(T) ADJ(N) positional_term(U). {
+     P = Terms::create(state);
+     P->add_positional_term(T);
+     P->add_positional_term(U);
+@@ -2704,7 +2832,7 @@
+     }
+ }
+ 
+-adj_expr(P) ::= adj_expr(P) ADJ(N) TERM(T). {
++adj_expr(P) ::= adj_expr(P) ADJ(N) positional_term(T). {
+     P->add_positional_term(T);
+     if (N) {
+         P->adjust_window(N->get_termpos());
+--- a/queryparser/termgenerator_internal.cc
++++ b/queryparser/termgenerator_internal.cc
+@@ -187,7 +187,13 @@
+ template<typename ACTION>
+ static void
+ parse_terms(Utf8Iterator itor, unsigned break_flags, bool with_positions,
+-            ACTION action)
++            ACTION action
++#ifdef HAVE_SCWS2
++            , Scws2Tokenizer* scws = nullptr
++            , const unordered_map<string, double>* highlights = nullptr
++            , Scws2IndexPosition* position = nullptr
++#endif
++            )
+ {
+     while (true) {
+         // Advance to the start of the next term.
+@@ -199,6 +205,105 @@
+             ++itor;
+         }
+ 
++#ifdef HAVE_SCWS2
++        if (scws && scws2_is_han(*itor)) {
++            const char* start = itor.raw();
++            do { ++itor; } while (itor != Utf8Iterator() && scws2_is_han(*itor));
++            string span(start, itor.raw() - start);
++            auto tokens = scws->segment(span);
++            if (position) {
++                struct Primary {
++                    size_t begin, end;
++                    termpos posting;
++                };
++                vector<Primary> primaries;
++                // Process primaries first: token order and overlapping extras
++                // must never move the main position counter backwards/forwards.
++                for (const auto& token : tokens) {
++                    if (token.kind != SCWS2_PRIMARY) continue;
++                    termpos before = *position->current;
++                    string word = Unicode::tolower(span.substr(token.offset, token.length));
++                    size_t left = itor.left() + span.size() - token.offset - token.length;
++                    if (!action(word, with_positions, left)) return;
++                    termpos accepted = *position->current > before ? *position->current : 0;
++                    primaries.push_back({token.offset, token.offset + token.length, accepted});
++                }
++                size_t owner = 0;
++                for (const auto& token : tokens) {
++                    if (token.kind == SCWS2_PRIMARY) continue;
++                    while (owner < primaries.size() && primaries[owner].end <= token.offset) ++owner;
++                    position->posting = 0;
++                    if (owner < primaries.size() && token.offset >= primaries[owner].begin &&
++                        token.offset + token.length <= primaries[owner].end)
++                        position->posting = primaries[owner].posting;
++                    position->secondary = true;
++                    string word = Unicode::tolower(span.substr(token.offset, token.length));
++                    size_t left = itor.left() + span.size() - token.offset - token.length;
++                    if (!action(word, with_positions && position->posting != 0, left)) return;
++                }
++                position->secondary = false;
++                position->posting = 0;
++                continue;
++            }
++            if (highlights) {
++                // Choose non-overlapping matching spans, longest first at a
++                // common start. This lets secondary/crossing hits highlight
++                // without feeding backwards offsets into the snippet pipeline.
++                vector<scws2_token_t> matches;
++                size_t end = 0;
++                for (const auto& token : tokens) {
++                    if (token.offset < end) continue;
++                    string word = Unicode::tolower(span.substr(token.offset, token.length));
++                    if (highlights->find(word) == highlights->end()) continue;
++                    matches.push_back(token);
++                    end = token.offset + token.length;
++                }
++                auto selected = matches;
++                size_t m = 0;
++                for (const auto& token : tokens) {
++                    if (token.kind != SCWS2_PRIMARY) continue;
++                    while (m < matches.size() &&
++                           matches[m].offset + matches[m].length <= token.offset) ++m;
++                    if (m < matches.size() && matches[m].offset < token.offset + token.length) continue;
++                    selected.push_back(token);
++                }
++                sort(selected.begin(), selected.end(), [](const scws2_token_t& a,
++                                                          const scws2_token_t& b) {
++                    return a.offset < b.offset;
++                });
++                // Feed uncovered text too: the native snippet pipeline needs
++                // each preceding word end to locate the exact highlight start.
++                vector<scws2_token_t> partition;
++                size_t cursor = 0;
++                for (const auto& token : selected) {
++                    if (token.offset > cursor) {
++                        scws2_token_t gap{};
++                        gap.offset = cursor; gap.length = token.offset - cursor;
++                        gap.kind = SCWS2_PRIMARY;
++                        partition.push_back(gap);
++                    }
++                    partition.push_back(token);
++                    cursor = token.offset + token.length;
++                }
++                if (cursor < span.size()) {
++                    scws2_token_t gap{};
++                    gap.offset = cursor; gap.length = span.size() - cursor;
++                    gap.kind = SCWS2_PRIMARY;
++                    partition.push_back(gap);
++                }
++                tokens.swap(partition);
++            }
++            for (const auto& token : tokens) {
++                string word = Unicode::tolower(span.substr(token.offset, token.length));
++                // Snippet spans follow the non-overlapping display partition;
++                // index positions are handled independently above.
++                bool positional = with_positions && (token.kind == SCWS2_PRIMARY || highlights);
++                size_t left = itor.left() + span.size() - token.offset - token.length;
++                if (!action(word, positional, left)) return;
++            }
++            continue;
++        }
++#endif
+         string term;
+         // Look for initials separated by '.' (e.g. P.T.O., U.N.C.L.E).
+         // Don't worry if there's a trailing '.' or not.
+@@ -238,7 +343,11 @@
+                 Unicode::append_utf8(term, ch);
+                 prevch = ch;
+                 if (++itor == Utf8Iterator() ||
+-                    (break_flags && is_unbroken_script(*itor)))
++                    (break_flags && is_unbroken_script(*itor))
++#ifdef HAVE_SCWS2
++                    || (scws && scws2_is_han(*itor))
++#endif
++                    )
+                     goto endofterm;
+                 ch = check_wordchar(*itor);
+             } while (ch);
+@@ -322,8 +431,14 @@
+     prefixed_stemmed_term.append(prefix);
+     auto prefixed_stemmed_size = prefixed_stemmed_term.size();
+ 
++#ifdef HAVE_SCWS2
++    Scws2IndexPosition scws_position{&cur_pos};
++#endif
+     parse_terms(itor, break_flags, with_positions,
+         [=, &prefixed_term, &prefixed_stemmed_term
++#ifdef HAVE_SCWS2
++        , &scws_position
++#endif
+ #if __cplusplus >= 201907L
+ // C++20 no longer supports implicit `this` in lambdas but older C++ versions
+ // don't allow `this` here.
+@@ -339,18 +454,31 @@
+ 
+             if (strategy == TermGenerator::STEM_SOME ||
+                 strategy == TermGenerator::STEM_NONE ||
++#ifdef HAVE_SCWS2
++                (!break_flags && scws2_is_han(*Utf8Iterator(term))) ||
++#endif
+                 strategy == TermGenerator::STEM_SOME_FULL_POS) {
+                 prefixed_term.append(term);
+                 if (positional) {
+-                    if (rare(cur_pos >= pos_limit))
+-                        throw Xapian::RangeError("termpos limit exceeded");
+-                    doc.add_posting(prefixed_term, ++cur_pos, wdf_inc);
++#ifdef HAVE_SCWS2
++                    if (scws_position.secondary) {
++                        doc.add_posting(prefixed_term, scws_position.posting, wdf_inc);
++                    } else
++#endif
++                    {
++                        if (rare(cur_pos >= pos_limit))
++                            throw Xapian::RangeError("termpos limit exceeded");
++                        doc.add_posting(prefixed_term, ++cur_pos, wdf_inc);
++                    }
+                 } else {
+                     doc.add_term(prefixed_term, wdf_inc);
+                 }
+                 prefixed_term.resize(prefix_size);
+             }
+ 
++#ifdef HAVE_SCWS2
++            if (!break_flags && scws2_is_han(*Utf8Iterator(term))) return true;
++#endif
+             // MSVC seems to need "this->" on member variables in this
+             // situation.
+             if ((this->flags & FLAG_SPELLING) && prefix_size == 0)
+@@ -387,7 +515,11 @@
+             prefixed_stemmed_term.resize(prefixed_stemmed_size);
+ 
+             return true;
+-        });
++        }
++#ifdef HAVE_SCWS2
++        , break_flags ? nullptr : &scws2, nullptr, &scws_position
++#endif
++        );
+ }
+ 
+ struct Sniplet {
+@@ -911,6 +1043,9 @@
+     if (longest_phrase) phrase.resize(longest_phrase - 1);
+     size_t phrase_next = 0;
+     bool matchfound = false;
++#ifdef HAVE_SCWS2
++    Scws2Tokenizer snippet_scws;
++#endif
+     parse_terms(Utf8Iterator(text), break_flags, true,
+         [&](const string & term, bool positional, size_t left) {
+             // FIXME: Don't hardcode this here.
+@@ -1077,7 +1212,11 @@
+ 
+             term_start = term_end;
+             return true;
+-        });
++        }
++#ifdef HAVE_SCWS2
++        , break_flags ? nullptr : &snippet_scws, &loose_terms
++#endif
++        );
+ 
+     snip.done();
+ 
+--- a/tests/api_queryparser.cc
++++ b/tests/api_queryparser.cc
+@@ -20,6 +20,9 @@
+  */
+ 
+ #include <config.h>
++#ifdef HAVE_SCWS2
++#include <scws2.h>
++#endif
+ 
+ #include "api_queryparser.h"
+ 
+@@ -709,7 +712,11 @@
+     { "authortitle:richard-boulton", "((Arichard@1 PHRASE 2 Aboulton@2) OR (XTrichard@1 PHRASE 2 XTboulton@2))"},
+     { "authortitle:\"richard boulton\"", "((Arichard@1 PHRASE 2 Aboulton@2) OR (XTrichard@1 PHRASE 2 XTboulton@2))"},
+     // Test FLAG_NGRAMS isn't on by default:
++#ifdef HAVE_SCWS2
++    { "久有归天愿", "(久@1 OR 有@2 OR 归@3 OR 天@4 OR 愿@5)" },
++#else
+     { "久有归天愿", "Z久有归天愿@1" },
++#endif
+     { NULL, "NGRAMS" }, // Enable FLAG_NGRAMS
+     // Test queries which don't need word break finding still parse the same:
+     { "gtk+ -gnome", "(Zgtk+@1 AND_NOT Zgnome@2)" },
+@@ -784,6 +791,12 @@
+ 
+ DEFINE_TESTCASE(queryparser1, !backend) {
+     Xapian::QueryParser queryparser;
++#ifdef HAVE_SCWS2
++    // Keep this parser regression independent of the installed dictionary.
++    auto context = scws2_new();
++    if (!context) throw std::bad_alloc();
++    queryparser.set_scws2(context);
++#endif
+     queryparser.set_stemmer(Xapian::Stem("english"));
+     queryparser.set_stemming_strategy(Xapian::QueryParser::STEM_SOME);
+     queryparser.add_prefix("author", "A");
