@@ -77,9 +77,141 @@
  AC_SUBST([XAPIAN_CMAKE_LIBS])
  
  XAPIAN_CMAKE_SHARED=
+--- a/include/xapian/query.h
++++ b/include/xapian/query.h
+@@ -640,6 +640,17 @@
+         return TermIterator();
+     }
+ 
++    /** Begin iterator over match-determining branches, in query-position order.
++     *  Excludes right-hand branches of AND_NOT and AND_MAYBE, recursively.
++     *  Synonym alternatives and filters are retained. get_terms_begin() still
++     *  returns all branches. Intended for query display, logging and highlighting.
++     */
++    const TermIterator get_main_terms_begin() const;
++
++    const TermIterator get_main_terms_end() const noexcept {
++        return TermIterator();
++    }
++
+     /** Begin iterator for unique terms in the query object.
+      *
+      *  Terms are sorted and terms with the same name removed from the list.
+@@ -981,6 +992,8 @@
+     // Pass argument as void* to avoid need to include <vector>.
+     XAPIAN_VISIBILITY_INTERNAL
+     virtual void gather_terms(void * void_terms) const;
++    XAPIAN_VISIBILITY_INTERNAL
++    virtual void gather_main_terms(void * void_terms) const;
+ };
+ 
+ inline const Query
+--- a/api/query.cc
++++ b/api/query.cc
+@@ -194,14 +194,15 @@
+                                                        min_prefix_len);
+ }
+ 
+-const TermIterator
+-Query::get_terms_begin() const
++static const TermIterator
++query_terms_begin(const Query::Internal* internal, bool main_only)
+ {
+     if (!internal)
+         return TermIterator();
+ 
+     vector<pair<Xapian::termpos, string>> terms;
+-    internal->gather_terms(static_cast<void*>(&terms));
++    if (main_only) internal->gather_main_terms(static_cast<void*>(&terms));
++    else internal->gather_terms(static_cast<void*>(&terms));
+     sort(terms.begin(), terms.end());
+ 
+     vector<string> v;
+@@ -217,6 +218,18 @@
+         old_term = &(i.second);
+     }
+     return TermIterator(new VectorTermList(v.begin(), v.end()));
++}
++
++const TermIterator
++Query::get_terms_begin() const
++{
++    return query_terms_begin(internal.get(), false);
++}
++
++const TermIterator
++Query::get_main_terms_begin() const
++{
++    return query_terms_begin(internal.get(), true);
+ }
+ 
+ const TermIterator
+--- a/api/queryinternal.h
++++ b/api/queryinternal.h
+@@ -128,6 +128,7 @@
+     std::string get_description() const;
+ 
+     void gather_terms(void * void_terms) const;
++    void gather_main_terms(void * void_terms) const;
+ };
+ 
+ class QueryValueBase : public Query::Internal {
+@@ -241,6 +242,7 @@
+     void serialise(std::string & result) const;
+ 
+     void gather_terms(void * void_terms) const;
++    void gather_main_terms(void * void_terms) const;
+ 
+     virtual void add_subquery(const Xapian::Query & subquery) = 0;
+ 
+--- a/api/queryinternal.cc
++++ b/api/queryinternal.cc
+@@ -970,6 +970,12 @@
+ void
+ Query::Internal::gather_terms(void *) const
+ {
++}
++
++void
++Query::Internal::gather_main_terms(void* terms) const
++{
++    gather_terms(terms);
+ }
+ 
+ Xapian::termcount
+@@ -2310,6 +2316,16 @@
+ }
+ 
+ void
++QueryBranch::gather_main_terms(void* terms) const
++{
++    for (const auto& query : subqueries) {
++        Assert(query.internal);
++        query.internal->gather_main_terms(terms);
++        if (get_op() == Query::OP_AND_NOT || get_op() == Query::OP_AND_MAYBE) break;
++    }
++}
++
++void
+ QueryBranch::do_bool_or_like(OrContext& ctx,
+                              QueryOptimiser* qopt,
+                              TermFreqs* termfreqs,
+@@ -2488,6 +2504,12 @@
+ QueryScaleWeight::gather_terms(void * void_terms) const
+ {
+     subquery.internal->gather_terms(void_terms);
++}
++
++void
++QueryScaleWeight::gather_main_terms(void* terms) const
++{
++    subquery.internal->gather_main_terms(terms);
+ }
+ 
+ void QueryTerm::serialise(string & result) const
 --- a/include/xapian/queryparser.h
 +++ b/include/xapian/queryparser.h
-@@ -819,6 +819,23 @@
+@@ -819,6 +819,53 @@
  
      /// Destructor.
      ~QueryParser();
@@ -100,6 +232,36 @@
 +     *  The pointer remains owned by this object. Copies share the internals.
 +     */
 +    void* get_scws2();
++
++    enum synonym_flags {
++        SYNONYM_GLOBAL = 1,       ///< Fall back to global records for a field.
++        SYNONYM_MULTIWORD = 2     ///< Split stored targets into literal words.
++    };
++
++    /** Set extension flags (default 0). Field-specific records take priority.
++     *  GLOBAL targets acquire the current field prefix; a leading Z remains
++     *  before that prefix. MULTIWORD splits ASCII spaces/tabs, not query syntax.
++     */
++    void set_synonym_flags(unsigned flags);
++
++    /** Set the database-synonym scale (default 1), finite and non-negative.
++     *  With both scales at 1, use native OP_SYNONYM. Weighted mode uses MAX(original, scaled synonyms)
++     *  so branch weights actually affect ranking. Zero retains synonym recall.
++     *  This is a score preference, not a guaranteed ordering across documents.
++     */
++    void set_syn_scale(double scale);
++
++    /** Independently scale SCWS2 search alternatives and optional supplements.
++     *  Default 1; finite and non-negative. Does not change index terms/positions.
++     */
++    void set_scws2_scale(double scale);
++
++    /** Clear field prefixes, range processors, stop/unstem lists, errors and
++     *  corrected query. Reset synonym flags and both scales to defaults.
++     *  Keep the database, stemmer, stopper, default operator, expansion limits
++     *  and SCWS2 context. Copies sharing internals observe the reset too.
++     */
++    void clear();
  
      /** Set the stemmer.
       *
@@ -229,7 +391,7 @@
  namespace Xapian {
  
  class Utf8Iterator;
-@@ -90,6 +92,9 @@
+@@ -90,11 +92,17 @@
  class QueryParser::Internal : public Xapian::Internal::intrusive_base {
      friend class QueryParser;
      friend class ::State;
@@ -239,6 +401,14 @@
      Stem stemmer;
      stem_strategy stem_action = STEM_SOME;
      Xapian::Internal::opt_intrusive_ptr<const Stopper> stopper;
+     stop_strategy stop_mode = STOP_STEMMED;
+     Query::op default_op = Query::OP_OR;
++    unsigned synonym_options = 0;
++    double syn_scale = 1.0;
++    double scws2_scale = 1.0;
+     const char* errmsg = nullptr;
+     Database db;
+     std::list<std::string> stoplist;
 --- a/queryparser/termgenerator_internal.h
 +++ b/queryparser/termgenerator_internal.h
 @@ -28,12 +28,17 @@
@@ -261,7 +431,15 @@
      Xapian::Internal::opt_intrusive_ptr<const Stopper> stopper;
 --- a/queryparser/queryparser.cc
 +++ b/queryparser/queryparser.cc
-@@ -262,3 +262,36 @@
+@@ -29,6 +29,7 @@
+ #include "queryparser_internal.h"
+ 
+ #include <cstring>
++#include <cmath>
+ 
+ using namespace Xapian;
+ 
+@@ -262,3 +263,74 @@
      // FIXME : describe better!
      return "Xapian::QueryParser()";
  }
@@ -297,6 +475,44 @@
 +#else
 +    throw Xapian::FeatureUnavailableError("Xapian was built without SCWS2");
 +#endif
++}
++
++void
++QueryParser::set_synonym_flags(unsigned flags)
++{
++    if (flags & ~(SYNONYM_GLOBAL | SYNONYM_MULTIWORD))
++        throw Xapian::InvalidArgumentError("Unknown synonym extension flag");
++    internal->synonym_options = flags;
++}
++
++void
++QueryParser::set_syn_scale(double scale)
++{
++    if (!std::isfinite(scale) || scale < 0)
++        throw Xapian::InvalidArgumentError("Synonym scale must be finite and non-negative");
++    internal->syn_scale = scale;
++}
++
++void
++QueryParser::set_scws2_scale(double scale)
++{
++    if (!std::isfinite(scale) || scale < 0)
++        throw Xapian::InvalidArgumentError("SCWS2 scale must be finite and non-negative");
++    internal->scws2_scale = scale;
++}
++
++void
++QueryParser::clear()
++{
++    internal->field_map.clear();
++    internal->rangeprocs.clear();
++    internal->stoplist.clear();
++    internal->unstem.clear();
++    internal->errmsg = nullptr;
++    internal->corrected_query.clear();
++    internal->synonym_options = 0;
++    internal->syn_scale = 1.0;
++    internal->scws2_scale = 1.0;
 +}
 --- a/queryparser/termgenerator.cc
 +++ b/queryparser/termgenerator.cc
@@ -347,29 +563,36 @@
 +}
 --- a/queryparser/queryparser.lemony
 +++ b/queryparser/queryparser.lemony
-@@ -39,6 +39,7 @@
+@@ -39,8 +39,11 @@
  
  #include <algorithm>
  #include <cstring>
 +#include <functional>
  #include <limits>
  #include <list>
++#include <memory>
++#include <utility>
  #include <string>
-@@ -145,6 +146,10 @@
+ #include <string_view>
+ #include <vector>
+@@ -145,6 +148,11 @@
      termpos pos;
      Query query;
      unsigned edit_distance;
 +    bool unbroken = false;
++    bool force_synonyms = false;
 +#ifdef HAVE_SCWS2
 +    vector<scws2_token_t> scws_tokens;
 +#endif
  
      Term(const string &name_, termpos pos_)
          : name(name_), stem(QueryParser::STEM_NONE), pos(pos_) { }
-@@ -238,6 +243,13 @@
+@@ -236,6 +244,118 @@
+                 effective_default_op = Query::OP_AND;
+             }
          }
-     }
- 
++    }
++
 +#ifdef HAVE_SCWS2
 +    Scws2Tokenizer& scws_tokenizer() { return qpi->scws2; }
 +    bool use_scws2() const {
@@ -377,10 +600,136 @@
 +               && !is_ngram_enabled();
 +    }
 +#endif
-     string stem_term(const string &term) {
-         return qpi->stemmer(term);
++    bool synonym_layout_extensions() const { return qpi->synonym_options != 0; }
++    bool global_synonyms() const { return qpi->synonym_options & QueryParser::SYNONYM_GLOBAL; }
++    bool synonym_extensions() const {
++        return synonym_layout_extensions() || qpi->syn_scale != 1.0;
++    }
++    bool weighted_alternatives() const {
++#ifdef HAVE_SCWS2
++        return qpi->syn_scale != 1.0 || (use_scws2() && qpi->scws2_scale != 1.0);
++#else
++        return qpi->syn_scale != 1.0;
++#endif
++    }
++    double scws2_scale() const { return qpi->scws2_scale; }
++
++    static string synonym_key(const string& key, const string& prefix, bool stemmed = false) {
++        string word = stemmed ? key.substr(1) : key;
++        string value = stemmed ? "Z" + prefix : prefix;
++        if (!prefix.empty() && !word.empty() && prefix_needs_colon(prefix, word[0])) value += ':';
++        return value + word;
++    }
++
++    bool synonym_source(const string& name, const vector<string>& prefixes, bool partial = false) const {
++        for (const auto& prefix : prefixes) {
++            vector<string> keys{synonym_key(name, prefix)};
++            if (!prefix.empty() && (qpi->synonym_options & QueryParser::SYNONYM_GLOBAL)) keys.push_back(name);
++            for (const auto& key : keys) {
++                if (!partial) {
++                    if (qpi->db.synonyms_begin(key) != qpi->db.synonyms_end(key)) return true;
++                } else {
++                    auto i = qpi->db.synonym_keys_begin(key);
++                    if (i != qpi->db.synonym_keys_end(key) && startswith(*i, key)) return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    Query synonym_target(const string& raw, const string& prefix, termpos pos) const {
++        if (!(qpi->synonym_options & QueryParser::SYNONYM_MULTIWORD)) {
++            if (prefix.empty()) return Query(raw, 1, pos);
++            bool z = !raw.empty() && raw[0] == 'Z';
++            if (z && raw.size() == 1) return Query();
++            return Query(synonym_key(raw, prefix, z), 1, pos);
++        }
++        vector<Query> words;
++        size_t offset = 0;
++        while ((offset = raw.find_first_not_of(" \t", offset)) != string::npos) {
++            size_t end = raw.find_first_of(" \t", offset);
++            if (end == string::npos) end = raw.size();
++            string word = raw.substr(offset, end - offset);
++            bool z = word[0] == 'Z';
++            if (!z || word.size() > 1)
++                words.emplace_back(synonym_key(word, prefix, z), 1, pos);
++            offset = end;
++        }
++        return Query(default_op(), words.begin(), words.end());
++    }
++
++    Query synonym_query(Query original, const string& name, const string& stemmed,
++                        const vector<string>& prefixes, termpos pos) const {
++        vector<Query> alternatives;
++        for (const auto& prefix : prefixes) {
++            string key = synonym_key(name, prefix);
++            auto syn = qpi->db.synonyms_begin(key), end = qpi->db.synonyms_end(key);
++            if (syn == end && !stemmed.empty()) {
++                key = synonym_key(stemmed, prefix, true);
++                syn = qpi->db.synonyms_begin(key); end = qpi->db.synonyms_end(key);
++            }
++            bool global = false;
++            if (syn == end && !prefix.empty() && (qpi->synonym_options & QueryParser::SYNONYM_GLOBAL)) {
++                key = name;
++                syn = qpi->db.synonyms_begin(key); end = qpi->db.synonyms_end(key);
++                if (syn == end && !stemmed.empty()) {
++                    key = stemmed;
++                    syn = qpi->db.synonyms_begin(key); end = qpi->db.synonyms_end(key);
++                }
++                global = true;
++            }
++            for (; syn != end; ++syn) {
++                Query target = synonym_target(*syn, global ? prefix : string(), pos);
++                if (!target.empty()) alternatives.push_back(target);
++            }
++        }
++        return combine_synonyms(original, std::move(alternatives));
++    }
++
++    Query native_synonym_query(Query original, const string& key, termpos pos) const {
++        vector<Query> alternatives;
++        for (auto i = qpi->db.synonyms_begin(key); i != qpi->db.synonyms_end(key); ++i)
++            alternatives.push_back(synonym_target(*i, string(), pos));
++        return combine_synonyms(original, std::move(alternatives));
++    }
++
++    Query combine_synonyms(Query original, vector<Query> alternatives) const {
++        if (alternatives.empty()) return original;
++        if (!weighted_alternatives()) {
++            alternatives.insert(alternatives.begin(), original);
++            return Query(Query::OP_SYNONYM, alternatives.begin(), alternatives.end());
++        }
++        // OP_SYNONYM evaluates children with factor=0; scaling inside it is
++        // ineffective. Keep a separately scored branch and take the best score.
++        Query expanded(Query::OP_SYNONYM, alternatives.begin(), alternatives.end());
++        return Query(Query::OP_MAX, original, Query(Query::OP_SCALE_WEIGHT, expanded, qpi->syn_scale));
      }
-@@ -592,6 +604,59 @@
+ 
+     string stem_term(const string &term) {
+@@ -278,6 +398,10 @@
+     }
+ 
+     Query::op default_op() const {
++        // A default SYNONYM combiner has the same factor=0 issue as explicit
++        // SYN syntax. Preserve weighted children by taking the best branch.
++        if (effective_default_op == Query::OP_SYNONYM && weighted_alternatives())
++            return Query::OP_MAX;
+         return effective_default_op;
+     }
+ 
+@@ -418,6 +542,11 @@
+         return (*field_info->proc)(name);
+     }
+ 
++    if (state->synonym_extensions()) {
++        string stemmed;
++        if (stem != QueryParser::STEM_NONE) stemmed = 'Z' + state->stem_term(name);
++        return state->synonym_query(get_query(), name, stemmed, prefixes, pos);
++    }
+     Query q = get_query();
+ 
+     for (auto&& prefix : prefixes) {
+@@ -592,6 +721,79 @@
  Query *
  Term::as_unbroken_query() const
  {
@@ -394,7 +743,7 @@
 +            Term t(state, word, field_info, word, QueryParser::STEM_NONE, position);
 +            if (token.kind == SCWS2_PRIMARY) {
 +                ++position;
-+                if (!state->is_stopword(&t)) primary.push_back(t.get_query_with_auto_synonyms());
++                if (force_synonyms || !state->is_stopword(&t)) primary.push_back(force_synonyms ? t.get_query_with_synonyms() : t.get_query_with_auto_synonyms());
 +            } else {
 +                extra.push_back(t.get_query());
 +            }
@@ -413,15 +762,19 @@
 +                --budget;
 +                if (offset == name.size()) {
 +                    Query alternative(Query::OP_AND, path.begin(), path.end());
-+                    if (expanded && alternative.serialise() != original) alternatives.push_back(alternative);
++                    if (expanded && alternative.serialise() != original) {
++                        if (state->scws2_scale() != 1.0)
++                            alternative = Query(Query::OP_SCALE_WEIGHT, alternative, state->scws2_scale());
++                        alternatives.push_back(alternative);
++                    }
 +                    return;
 +                }
 +                for (const auto& token : tokens) {
 +                    if (token.offset != offset) continue;
 +                    string word = name.substr(token.offset, token.length);
 +                    Term t(state, word, field_info, word, QueryParser::STEM_NONE, pos);
-+                    bool stop = token.kind == SCWS2_PRIMARY && state->is_stopword(&t);
-+                    if (!stop) path.push_back(t.get_query_with_auto_synonyms());
++                    bool stop = !force_synonyms && token.kind == SCWS2_PRIMARY && state->is_stopword(&t);
++                    if (!stop) path.push_back(force_synonyms ? t.get_query_with_synonyms() : t.get_query_with_auto_synonyms());
 +                    visit(offset + token.length, expanded || token.kind != SCWS2_PRIMARY);
 +                    if (!stop) path.pop_back();
 +                }
@@ -429,10 +782,26 @@
 +            visit(0, false);
 +        }
 +        if (alternatives.size() > 1)
-+            q = Query(Query::OP_SYNONYM, alternatives.begin(), alternatives.end());
++            q = Query(state->weighted_alternatives() ? Query::OP_MAX : Query::OP_SYNONYM,
++                      alternatives.begin(), alternatives.end());
++        if (force_synonyms || (state->flags & QueryParser::FLAG_AUTO_MULTIWORD_SYNONYMS)) {
++            string key;
++            size_t count = 0;
++            for (const auto& token : tokens) {
++                if (token.kind != SCWS2_PRIMARY) continue;
++                if (count++) key += ' ';
++                key += name.substr(token.offset, token.length);
++            }
++            if (count > 1 && state->synonym_layout_extensions())
++                q = state->synonym_query(q, key, string(), field_info->prefixes, pos);
++        }
 +        // Supplements may improve ranking, never impose extra requirements.
-+        if (!primary.empty() && !extra.empty())
-+            q = Query(Query::OP_AND_MAYBE, q, Query(Query::OP_OR, extra.begin(), extra.end()));
++        if (!primary.empty() && !extra.empty()) {
++            Query supplement(Query::OP_OR, extra.begin(), extra.end());
++            if (state->scws2_scale() != 1.0)
++                supplement = Query(Query::OP_SCALE_WEIGHT, supplement, state->scws2_scale());
++            q = Query(Query::OP_AND_MAYBE, q, supplement);
++        }
 +        delete this;
 +        return new Query(q);
 +    }
@@ -440,7 +809,7 @@
      const auto& prefixes = field_info->prefixes;
      Query *q;
      vector<Query> prefix_subqs;
-@@ -939,6 +1004,22 @@
+@@ -939,6 +1141,22 @@
      }
      was_acronym = !term.empty();
  
@@ -463,7 +832,7 @@
      if (try_word_break && term.empty() && is_unbroken_script(*it)) {
          const char* start = it.raw();
          char_count = get_unbroken(it);
-@@ -957,6 +1038,9 @@
+@@ -957,6 +1175,9 @@
          char_count = 1;
          while (++it != end) {
              if (try_word_break && is_unbroken_script(*it)) break;
@@ -473,7 +842,7 @@
              unsigned ch = *it;
              if (is_extended_wildcard(ch, flags)) {
                  if (first_wildcard == term.npos) {
-@@ -1636,6 +1720,26 @@
+@@ -1636,6 +1857,26 @@
              }
  
              if (needs_word_break) {
@@ -500,7 +869,66 @@
                  Parse(&parser, UNBROKEN_WORDS, term_obj, &state);
                  // Drop out of IN_GROUP mode.
                  if (mode == IN_GROUP || mode == IN_GROUP2)
-@@ -2090,6 +2194,10 @@
+@@ -1893,7 +2134,17 @@
+             // This value is never used, but GCC 4.8 warns with
+             // -Wmaybe-uninitialized (GCC 5.4 doesn't).
+             vector<Term*>::size_type longest_match_end = 0;
+-            if (terms.size() - i >= 2) {
++            if (state->global_synonyms() && terms.size() - i >= 2) {
++                key = terms[i]->name;
++                for (auto j = i + 1; j < terms.size(); ++j) {
++                    if (terms[j]->field_info->prefixes != terms[i]->field_info->prefixes) break;
++                    key += ' '; key += terms[j]->name;
++                    if (state->synonym_source(key, terms[i]->field_info->prefixes)) {
++                        longest_match = key.size(); longest_match_end = j + 1;
++                    }
++                    if (!state->synonym_source(key, terms[i]->field_info->prefixes, true)) break;
++                }
++            } else if (terms.size() - i >= 2) {
+                 // Greedily try to match as many consecutive words as possible.
+                 key = terms[i]->name;
+                 key += ' ';
+@@ -1940,7 +2191,7 @@
+                     state->add_to_stoplist(terms[j]);
+                 } else {
+                     if (default_op_is_positional)
+-                        terms[i]->need_positions();
++                        terms[j]->need_positions();
+                     subqs2.push_back(terms[j]->get_query());
+                 }
+             }
+@@ -1957,9 +2208,14 @@
+ 
+             // Use the position of the first term for the synonyms.
+             TermIterator syn = db.synonyms_begin(key);
+-            Query q(Query::OP_SYNONYM,
+-                    SynonymIterator(syn, terms[begin]->pos, &q_original_terms),
+-                    SynonymIterator(db.synonyms_end(key)));
++            Query q = state->synonym_extensions()
++                ? (state->global_synonyms()
++                   ? state->synonym_query(q_original_terms, key, string(),
++                                         terms[begin]->field_info->prefixes, terms[begin]->pos)
++                   : state->native_synonym_query(q_original_terms, key, terms[begin]->pos))
++                : Query(Query::OP_SYNONYM,
++                        SynonymIterator(syn, terms[begin]->pos, &q_original_terms),
++                        SynonymIterator(db.synonyms_end(key)));
+             subqs.push_back(q);
+ 
+             begin = i;
+@@ -1989,7 +2245,11 @@
+     }
+ 
+     Query * q = NULL;
+-    if (!subqs.empty()) {
++    if (subqs.size() == 1 && state->synonym_extensions()) {
++        // The matched source already built its positional subquery. Wrapping
++        // this single compound in another NEAR/PHRASE is invalid in Xapian.
++        q = new Query(subqs[0]);
++    } else if (!subqs.empty()) {
+         if (default_op_is_positional) {
+             q = new Query(default_op, subqs.begin(), subqs.end(),
+                              subqs.size() + 9);
+@@ -2090,6 +2350,10 @@
  
      /// Add an unstemmed Term object to this Terms object.
      void add_positional_term(Term * term) {
@@ -511,7 +939,23 @@
          const auto& term_prefixes = term->field_info->prefixes;
          if (terms.empty()) {
              prefixes = &term_prefixes;
-@@ -2176,6 +2284,20 @@
+@@ -2125,6 +2389,15 @@
+             name += t->name;
+         }
+ 
++        if (state->synonym_extensions()) {
++            if (!uniform_prefixes || !prefixes) return as_phrase_query();
++            auto saved_prefixes = *prefixes;
++            if (!state->synonym_layout_extensions() && saved_prefixes.size() > 1)
++                saved_prefixes.resize(1);
++            unique_ptr<Query> original(as_opwindow_query(Query::OP_PHRASE, 0));
++            if (!original) return new Query();
++            return new Query(state->synonym_query(*original, name, string(), saved_prefixes, pos));
++        }
+         for (auto&& prefix : *prefixes) {
+             // Only try unstemmed for multi-word.
+             string term;
+@@ -2176,6 +2449,20 @@
  void
  Term::as_positional_unbroken(Terms* terms) const
  {
@@ -532,7 +976,30 @@
  #ifdef USE_ICU
      if (state->flags & QueryParser::FLAG_WORD_BREAKS) {
          for (WordIterator tk(name); tk != WordIterator(); ++tk) {
-@@ -2664,13 +2786,19 @@
+@@ -2343,7 +2630,7 @@
+ 
+ expr(A) ::= bool_arg(A) SYN bool_arg(B). {
+     VET_BOOL_ARGS(A, B, "SYN");
+-    *A = Query(Query::OP_SYNONYM, *A, *B);
++    *A = Query(state->weighted_alternatives() ? Query::OP_MAX : Query::OP_SYNONYM, *A, *B);
+     delete B;
+ }
+ 
+@@ -2602,7 +2889,12 @@
+     { T = P->as_synonym_phrase_query(state); }
+ 
+ compound_term(T) ::= UNBROKEN_WORDS(U). {
+-    { T = U->as_unbroken_query(); /*T-overwrites-U*/ }
++    T = U->as_unbroken_query(); /*T-overwrites-U*/
++}
++
++compound_term(T) ::= SYNONYM UNBROKEN_WORDS(U). {
++    U->force_synonyms = true;
++    T = U->as_unbroken_query(); /*T-overwrites-U*/
+ }
+ 
+ // phrase - The "inside the quotes" part of a double-quoted phrase.
+@@ -2664,13 +2956,19 @@
      P->set_empty_ok();
  }
  
@@ -553,7 +1020,7 @@
      P = Terms::create(state);
      P->add_positional_term(T);
      P->add_positional_term(U);
-@@ -2680,7 +2808,7 @@
+@@ -2680,7 +2978,7 @@
      }
  }
  
@@ -562,7 +1029,7 @@
      P->add_positional_term(T);
      if (N) {
          P->adjust_window(N->get_termpos());
-@@ -2694,7 +2822,7 @@
+@@ -2694,7 +2992,7 @@
  %type adj_expr {Terms *}
  %destructor adj_expr { delete $$; }
  
@@ -571,7 +1038,7 @@
      P = Terms::create(state);
      P->add_positional_term(T);
      P->add_positional_term(U);
-@@ -2704,7 +2832,7 @@
+@@ -2704,7 +3002,7 @@
      }
  }
  

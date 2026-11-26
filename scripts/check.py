@@ -26,11 +26,16 @@ with tempfile.TemporaryDirectory(prefix='xapian-scws2-check-') as temp:
     cc = shlex.split(os.environ.get('CC', 'cc'))
     subprocess.run(cc + ['-std=c11', '-O2', str(compiler_source), '-o', str(fixture_compiler)], check=True)
     subprocess.run([str(fixture_compiler), str(ROOT / 'tests/fixture.tsv'), str(fixture)], check=True)
-    command = shlex.split(os.environ.get('CXX', 'c++'))
-    command += ['-std=c++17', '-Wall', '-Wextra', str(ROOT / 'tests/integration.cc'),
-                '-I' + str(a.scws2_prefix / 'include'), '-L' + str(a.scws2_prefix / 'lib'),
-                '-Wl,-rpath,' + str(a.scws2_prefix / 'lib'),
-                '-Wl,-rpath,' + str(a.xapian_prefix / 'lib')]
-    dependencies = [] if '-lscws2' in flags else ['-lscws2']
-    subprocess.run(command + flags + dependencies + ['-o', str(temp / 'integration')], check=True)
-    subprocess.run([str(temp / 'integration'), str(fixture)], check=True)
+    for program in ['integration', 'compatibility']:
+        command = shlex.split(os.environ.get('CXX', 'c++'))
+        command += ['-std=c++17', '-Wall', '-Wextra', str(ROOT / ('tests/' + program + '.cc')),
+                    '-I' + str(a.scws2_prefix / 'include'), '-L' + str(a.scws2_prefix / 'lib'),
+                    '-Wl,-rpath,' + str(a.scws2_prefix / 'lib'),
+                    '-Wl,-rpath,' + str(a.xapian_prefix / 'lib')]
+        dependencies = [] if '-lscws2' in flags else ['-lscws2']
+        binary = temp / program
+        subprocess.run(command + flags + dependencies + ['-o', str(binary)], check=True)
+        arguments = [str(binary), str(fixture)]
+        if program == 'compatibility':
+            arguments.append(str(temp / 'databases'))
+        subprocess.run(arguments, check=True)

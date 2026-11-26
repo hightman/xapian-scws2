@@ -8,3 +8,5 @@ Default dictionary: SCWS2_PREFIX/etc/dict.xdb
 Installed dictionary SHA256: af9e223bb26f5474b81c236dea3592dcaf96659d32865ace39455db18ee25d9c
 Test fixture compiler source commit: 431a6e172c52e9d7521b0ae58ca3cbf4cf146030
 Dictionary source/license: installed etc/manifest.json and etc/LICENSE.jieba
+Legacy query extensions reference: xunsearch-dev/xapian-scws/patch.xapian-core-scws (Xapian 1.4.20)
+Legacy patch SHA256: cb099d0e0aac43158beac927c959c4ee02fca140bdb79bc37fa36571b52d0ffc

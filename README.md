@@ -6,14 +6,74 @@
 
 ## 补丁与发行流程
 
-1. 补丁只修改 `configure.ac`、`.lemony`、手写 C++/头文件及 Automake 源清单等维护源。`configure`、`config.h.in`、`Makefile.in`、`queryparser_internal.cc` 和 token 生成头由再生成流程产生，不进入补丁；当前源码补丁涉及 12 个文件。
+1. 补丁只修改 `configure.ac`、`.lemony`、手写 C++/头文件及 Automake 源清单等维护源。`configure`、`config.h.in`、`Makefile.in`、`queryparser_internal.cc` 和 token 生成头由再生成流程产生，不进入补丁；当前源码补丁涉及 16 个文件。
 2. 获取官方源码后，先应用补丁，再用 Autotools 和 Xapian 自带 Lemon 生成构建脚本与解析器。发行包包含生成结果，普通用户从发行包编译无需再安装这些生成工具。
 3. configure 使用 scws2 的安装元数据：优先读取 `scws2.pc`，无 pkg-config 元数据时按显式 prefix 探测。链接测试包含 `scws2.h`、其依赖的 `scws2_version.h` 和 search/result API，确认头文件和库提供所需接口。
 4. 默认词典为 **`SCWS2_PREFIX/etc/dict.xdb`**。默认值取 scws2 的安装 prefix，不随 Xapian prefix 改变；支持显式覆盖。
 5. scws2 核心和词典分别构建、分发与安装。集成测试在临时目录编译 scws2 源码中的词典编译器。
 6. 工作目录已初始化为 Git 仓库。下载源码、构建目录及发行资产分别放在忽略的 `research/`、`build/`、`dist/` 中。
 
-**本轮不迁移 XS 定制的同义词 scale、全局同义词展开、多词目标扩展、`clear()` 或查询词枚举过滤。** Xapian 上游原有同义词能力保留。对搜索有通用收益的 XS 能力仍可在后续进入本补丁；其中同义词 scale 优先讨论：保留扩展召回，优先主词匹配、弱化同义词排名，并区分人工同义词与分词补词的权重。
+## 查询扩展及与 xapian-scws 的对照
+
+对照依据是 `xunsearch-dev/xapian-scws/patch.xapian-core-scws`（基于 Xapian 1.4.20），并核对 Xunsearch 的 SDK 和服务端调用。本补丁提供可复用的库能力，不修改 Xunsearch 服务或协议。
+
+| 能力 | 当前处理 |
+| --- | --- |
+| 中文分词、分词句柄、词典加载、中文不生成 Z 词项 | 使用 SCWS2 search API；包含补词共享主词位置，交叉补词不占位置 |
+| 同义词倍率 `set_syn_scale()` | 已加入；用实际文档分数验证，不照搬无效的内层缩放方式 |
+| 全局同义词表用于字段查询 | 可用 `SYNONYM_GLOBAL` 开启；字段专属记录优先，未命中才回退全局 |
+| 多词目标及 Z 词干标记 | 可用 `SYNONYM_MULTIWORD` 开启；按空格/Tab 分词，保留字段与词干编码 |
+| 多词原词、显式同义词、多个字段前缀 | 使用统一展开逻辑；处理英语词组和连续中文段的完整主词序列，显式 `~中文` 也可使用 |
+| 分词补词权重 | 新增独立的 `set_scws2_scale()`，避免与人工同义词混用一个参数 |
+| `QueryParser::clear()` | 已加入明确的局部重置契约，保留词典上下文以供复用 |
+| 忽略否定词和额外加权词的枚举 | 新增 `Query::get_main_terms_begin/end()`；原始 `get_terms_begin/end()` 保持完整枚举 |
+| SCWS 1.x 字符集、运行时规则、multi 数值和默认用户词典约定 | 不迁移这些引擎专属约定；SCWS2 的选项与词典通过其 API 显式配置 |
+
+上述查询扩展即使在 `--without-scws2` 构建中也可使用；SCWS2 分词控制只在启用的分词路径中生效。默认扩展标志为 0，两种倍率均为 1；现有默认查询行为保留。
+
+### 同义词与补词的排名
+
+```cpp
+qp.set_synonym_flags(Xapian::QueryParser::SYNONYM_GLOBAL |
+                     Xapian::QueryParser::SYNONYM_MULTIWORD);
+qp.set_syn_scale(0.3);    // 人工同义词分支相对原词降权，仍保留召回
+qp.set_scws2_scale(0.5);   // 独立调整分词替代路径和可选补词
+qp.set_default_op(Xapian::Query::OP_AND);
+auto query = qp.parse_query(text, Xapian::QueryParser::FLAG_DEFAULT |
+                                 Xapian::QueryParser::FLAG_AUTO_MULTIWORD_SYNONYMS);
+```
+
+如果只需要同义词降权，直接设置 `set_syn_scale()` 并使用原有同义词搜索标志即可，不必设置 `set_synonym_flags()`；后者只控制全局回退和多词目标这两项数据解释策略。
+
+两种倍率必须是有限非负数；无效设置抛出 `InvalidArgumentError` 并保留原值。0 保留对应分支的匹配能力但不给该分支得分，1 表示不降权，大于 1 可增强。是否展开数据库同义词仍由上游 AUTO/显式同义词标志控制；仅设置倍率不会自动开启它们。
+
+Xapian 2 的 `OP_SYNONYM` 把子分支作为不计分的候选集合，再统一计算虚拟词权重；因此 `SYNONYM(original, 0.3 * synonym)` 中的内层比例不能实现所需排名。两种倍率均为 1 时保留此原生机制；启用加权后使用 `MAX(original, scale * expanded)` 让原词与扩展分支独立计分，取最高分，避免原词与同义词两边得分直接相加。解析器内部的 SYN 运算、默认 SYNONYM 操作符和 SCWS2 替代组合也相应保护这些权重。
+
+在词频、文档长度相同的对照中，倍率 0.25 使同义词文档得分为原词文档的四分之一。实际排序仍取决于词频、文档长度及其他查询条件；这不是“所有原词命中文档必须排在所有同义词文档之前”的硬规则。由于独立分支与虚拟词的统计口径不同，不能把倍率视为对原生最终总分直接乘法。调用方自行将加权查询再次放入原生 `OP_SYNONYM` 时，也需注意该操作会忽略内层缩放。
+
+这些参数只影响查询，不改写词项、位置或索引格式；为启用这些查询扩展无需重建索引。
+
+### 同义词存储与字段
+
+`set_synonym_flags()` 覆盖全部扩展标志，未知位报错。默认 0 保留上游的字段查找和不透明目标词项处理：
+
+- `SYNONYM_GLOBAL`：依次查当前字段的原词、词干记录，再查全局原词、词干记录；不会合并覆盖字段专属表。全局目标获得当前字段前缀，例如全局 `检索 → 搜索` 用于 `title` 字段时，仍只检索该字段。
+- `SYNONYM_MULTIWORD`：把同义词目标按 ASCII 空格/Tab 拆成字面词项，以当前默认操作符组合。例如 AND 下 `nyc → new york` 要求两个目标词，OR 下任一目标词即可；它不是自动短语，也不把 `OR`、括号或通配符当查询语法解释。空目标不扩展为全匹配。
+- 全局词干目标如 `Zfind` 加到前缀 B 时成为 `ZBfind`；字段专属记录中的目标本来就应保存完整编码。多词目标启用后，开头的 Z 作为词干标记处理，调用方应按索引词项编码存储目标。
+- 启用扩展标志后，连续中文段可用空格连接其主词作为完整源键，例如 `中文 分词` 对应查询段 `中文分词`。普通引号短语不自动做数据库同义词展开；显式同义词短语可通过 `~"hello world"` 使用。复杂展开分支用于位置运算仍受 Xapian 对叶子子查询的限制。
+
+### 解析器重置与查询词枚举
+
+`clear()` 清除字段前缀、范围处理器、停用词记录、unstem 映射、错误与纠错结果；把同义词标志恢复 0、两种倍率恢复 1。它保留数据库、stemmer、stopper、默认操作符、展开限制和 SCWS2 上下文，避免重复加载词典。复制的解析器共享内部状态，因此也会观察到重置；每次取出复用实例后应重新设置本次所需标志和倍率。
+
+`get_main_terms_begin/end()` 递归忽略 `AND_NOT` 的右支和 `AND_MAYBE` 的额外加权支，其余分支正常枚举，保留查询位置顺序及同位置去重规则。它适合生成展示词、高亮词和搜索日志，不等于某篇文档实际匹配了哪些词；后者仍使用 `Enquire::get_matching_terms_begin()`。例如：
+
+```cpp
+for (auto i = query.get_main_terms_begin(); i != query.get_main_terms_end(); ++i) {
+    // “手机 NOT 二手”返回“手机”；可选品牌加权词也不出现在这里。
+}
+```
+
 
 ## 安装 scws2 核心
 
@@ -172,9 +232,9 @@ python3 scripts/check.py --scws2-source=/path/to/scws2
 python3 scws2-tests/scripts/check.py --scws2-source=/path/to/scws2
 ```
 
-验证覆盖默认加载、search 补词、共享/交叉位置、短语/NEAR/ADJ、字段间隔、英文词干、失败保持原状态、所有权、高亮、位置上限、中英混排及“南京大桥”案例。当前实测平台为 macOS arm64；Linux 尚未在本项目实测。
+验证分为分词整合和查询兼容两组，覆盖默认加载、search 补词、共享/交叉位置、短语/NEAR/ADJ、字段间隔、英文词干、失败保持原状态、所有权、高亮、位置上限、中英混排及“南京大桥”案例，以及同义词实际分数、全局/字段/多词展开、清理复用和主查询词枚举。当前实测平台为 macOS arm64；Linux 尚未在本项目实测。
 
-### 本轮实测结果
+### 分词整合基线验证（2026-11-26）
 
 2026-11-26，macOS arm64，使用 `/usr/local/scws2` 中 pkg-config 版本为 0.1.1 的库：
 
@@ -183,3 +243,10 @@ python3 scws2-tests/scripts/check.py --scws2-source=/path/to/scws2
 - 安装后的共享库和直接链接两个静态库，分别通过 55 项集成检查。当前 `/usr/local/xapian2` 已更新，默认词典为 `/usr/local/scws2/etc/dict.xdb`。
 - 上游 API 回归：none 150 项、inmemory 353 项、glass 444 项通过，按上游条件分别跳过 0/9/4 项；internaltest、stemtest、unittest 通过，stemtest 的外部词典用例按环境跳过。
 - 关闭 scws2 的配置及查询/索引相关源码编译通过。本轮没有重新运行远程 TCP 后端或 Linux 验证，不将上述结果等同于全平台全量验收。
+
+### 查询扩展验证（2026-11-27）
+
+- 分词整合基线的 55 项检查保持通过；新增 66 项查询兼容检查通过，覆盖实际倍率、倍率 0 召回、独立补词权重、嵌套组合、字段与全局优先级、多词目标/原词、多前缀、Z 标记、显式中文同义词、清理复用及主查询词枚举。
+- 关闭 scws2 时，52 项通用查询检查通过；新增通用能力不要求加载分词库或词典。
+- 上游 none 150、inmemory 353、glass 444 项 API 回归及 internaltest、stemtest、unittest 通过。关闭 scws2 的 none 150 和 inmemory 353 项也通过；跳过项沿用上游环境条件。
+- 核对源码补丁仅含 16 个维护源文件；生成解析器及 Autotools 文件仍只进入源码发行包。本轮没有运行 Linux 或远程 TCP 验证。

@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
     'configure.ac',
+    'include/xapian/query.h', 'api/query.cc', 'api/queryinternal.h', 'api/queryinternal.cc',
     'include/xapian/queryparser.h', 'include/xapian/termgenerator.h',
     'queryparser/Makefile.mk', 'queryparser/scws2-tokenizer.h',
     'queryparser/queryparser_internal.h', 'queryparser/termgenerator_internal.h',
