@@ -112,6 +112,129 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(release.main(), 0)
                 download.assert_not_called()
 
+    def test_publish_cached_release_skips_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = self.make_release(root / 'dist')
+            target = ('hightman/xunsearch-scws2', 'v2.1.0', 'commit')
+            with patch.object(release, 'ROOT', root), \
+                    patch.object(sys, 'argv', ['release.py', '2.1.0', '--publish']), \
+                    patch.object(release, 'publish_target', return_value=target), \
+                    patch.object(release, 'publish_release') as publish, \
+                    patch.object(release, 'download') as download, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(release.main(), 0)
+                download.assert_not_called()
+                publish.assert_called_once_with(output, '2.1.0', target)
+
+    def test_publish_builds_missing_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ('include/scws2.h', 'etc/dict.xdb', 'tools/scws2-dict.c'):
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(list(map(str, argv)))
+                if any(str(item).endswith('/package.py') for item in argv):
+                    self.make_release(root / 'dist')
+
+            argv = ['release.py', '2.1.0', '--publish', '--scws2-prefix', temp, '--scws2-source', temp]
+            with patch.object(release, 'ROOT', root), patch.object(sys, 'argv', argv), \
+                    patch.object(release, 'publish_target'), \
+                    patch.object(release, 'publish_release') as publish, \
+                    patch.object(release, 'select_patch', return_value=((2, 1, 0), Path(__file__))), \
+                    patch.object(release.platform, 'platform', return_value='test-platform'), \
+                    patch.object(release, 'download', return_value=(root / 'upstream.tar.xz', 'digest')), \
+                    patch.object(release.subprocess, 'run', side_effect=run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(release.main(), 0)
+                publish.assert_called_once()
+            self.assertTrue(any(argv[0] == 'make' for argv in commands))
+            self.assertTrue((root / 'dist/xapian-scws2-2.1.0.tar.validation.json').is_file())
+
+    def test_publish_tag_conflicts_abort_before_build(self):
+        for local, remote in [('v2.1.0', ''), ('', 'commit refs/tags/v2.1.0')]:
+            def git(*args):
+                return {'status': '', 'remote': 'git@github.com:hightman/xunsearch-scws2.git',
+                        'tag': local, 'ls-remote': remote}[args[0]]
+
+            with self.subTest(local=local, remote=remote), \
+                    patch.object(sys, 'argv', ['release.py', '2.1.0', '--publish']), \
+                    patch.object(release.shutil, 'which', return_value='/bin/gh'), \
+                    patch.object(release, 'git', side_effect=git), \
+                    patch.object(release.subprocess, 'run') as run, \
+                    patch.object(release, 'download') as download, \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(release.main(), 1)
+                self.assertIn('tag v2.1.0 already exists', errors.getvalue())
+                download.assert_not_called()
+                self.assertEqual(run.call_count, 1)  # authentication only
+
+    def test_publish_requires_clean_tree(self):
+        with patch.object(release.shutil, 'which', return_value='/bin/gh'), \
+                patch.object(release, 'git', return_value=' M README.md'), \
+                patch.object(release.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'clean working tree'):
+                release.publish_target('2.1.0')
+            run.assert_not_called()
+
+    def test_publish_uploads_assets_before_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = self.make_release(Path(temp))
+            target = ('hightman/xunsearch-scws2', 'v2.1.0', 'commit')
+            report = output.with_suffix('.validation.json')
+            report.write_text(release.json.dumps({'version': '2.1.0', 'archive': output.name,
+                                                  'sha256': upstream.sha256(output)}))
+            with patch.object(release, 'publish_target', return_value=target), \
+                    patch.object(release.subprocess, 'run') as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                release.publish_release(output, '2.1.0', target)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands[0][:4], ['git', 'tag', '-a', 'v2.1.0'])
+            self.assertEqual(commands[1], ['git', 'push', 'origin', 'refs/tags/v2.1.0:refs/tags/v2.1.0'])
+            self.assertIn('--draft', commands[2])
+            for asset in (output, Path(str(output) + '.sha256'), report):
+                self.assertIn(str(asset), commands[2])
+            self.assertEqual(commands[3][-1], '--draft=false')
+
+    def test_failed_upload_does_not_publish_draft(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = self.make_release(Path(temp))
+            target = ('hightman/xunsearch-scws2', 'v2.1.0', 'commit')
+
+            def run(argv, **kwargs):
+                if argv[:3] == ['gh', 'release', 'create']:
+                    raise subprocess.CalledProcessError(1, argv)
+
+            with patch.object(release, 'publish_target', return_value=target), \
+                    patch.object(release.subprocess, 'run', side_effect=run) as command, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release.publish_release(output, '2.1.0', target)
+            self.assertFalse(any(call.args[0][:3] == ['gh', 'release', 'edit']
+                                 for call in command.call_args_list))
+
+    def test_publish_rejects_stale_report_and_changed_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = self.make_release(Path(temp))
+            target = ('hightman/xunsearch-scws2', 'v2.1.0', 'commit')
+            report = output.with_suffix('.validation.json')
+            report.write_text('{}')
+            with patch.object(release.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'validation record'):
+                    release.publish_release(output, '2.1.0', target)
+                run.assert_not_called()
+            report.unlink()
+            with patch.object(release, 'publish_target', return_value=(*target[:2], 'new-commit')), \
+                    patch.object(release.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'target changed'):
+                    release.publish_release(output, '2.1.0', target)
+                run.assert_not_called()
+
     def test_failure_preserves_previous_release_and_diagnostics(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -128,12 +251,15 @@ class ReleaseTests(unittest.TestCase):
                 if argv[0] == 'make':
                     raise subprocess.CalledProcessError(1, argv)
 
-            argv = ['release.py', '2.1.0', '--force', '--scws2-prefix', temp, '--scws2-source', temp]
+            argv = ['release.py', '2.1.0', '--force', '--publish', '--scws2-prefix', temp, '--scws2-source', temp]
             with patch.object(release, 'ROOT', root), patch.object(sys, 'argv', argv), \
+                    patch.object(release, 'publish_target'), \
+                    patch.object(release, 'publish_release') as publish, \
                     patch.object(release, 'download', return_value=(root / 'upstream.tar.xz', 'digest')), \
                     patch.object(release.subprocess, 'run', side_effect=command), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(release.main(), 1)
+                publish.assert_not_called()
             self.assertEqual(output.read_bytes(), original)
             self.assertFalse(any('package.py' in item for argv in commands for item in argv))
             self.assertTrue(list((root / 'build').glob('release-*/build.log')))

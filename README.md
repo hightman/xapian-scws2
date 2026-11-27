@@ -102,9 +102,14 @@ make install
 python3 scripts/release.py                 # 获取官方最新稳定发布版
 python3 scripts/release.py 2.1.0           # 指定版本，最低 2.0.0
 python3 scripts/release.py 2.1.0 --force    # 更新补丁后重新制作同版本
+python3 scripts/release.py --publish       # 制作或复用最新稳定版并发布到 GitHub
 ```
 
 可用 `-j N` 设置构建并行度，`--scws2-prefix` 指定已安装核心库，`--scws2-source` 指定 scws2 源码目录；测试需要其中的 `tools/scws2-dict.c` 编译临时小词典。
+
+`--publish` 需要已登录的 GitHub CLI（`gh auth login`）、指向 GitHub 仓库的 `origin` 和干净的 Git 工作区。可指定版本，例如 `python3 scripts/release.py 2.1.0 --publish`；本地产物缺失或校验不通过时先构建，构建或测试失败立即中断，保留日志，不创建 tag 或 Release。`--force --publish` 强制重建后发布。
+
+发布时为当前提交创建并推送 `vX.Y.Z` tag，上传源码包、SHA256 文件及存在时的验证记录，附件全部上传成功后才公开 Release。本地或远程已有同名 tag 时直接中断，不覆盖；发布中断后保留已创建的 tag 和草稿 Release，供维护者检查处理后再重试。
 
 入口先核对 `dist` 中同版本产物的 SHA256 和包内版本，有效则复用；否则下载上游源码、应用零 fuzz 补丁、重新生成构建文件和解析器，再编译、临时安装并测试。全部通过后生成：
 

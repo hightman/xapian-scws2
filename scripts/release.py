@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -65,10 +66,72 @@ def download(version, directory):
     return archive, digest
 
 
+def git(*arguments):
+    return subprocess.run(['git', *arguments], cwd=ROOT, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def publish_target(version):
+    """Check prerequisites and tag conflicts before building or publishing."""
+    if not shutil.which('gh'):
+        raise ValueError('--publish requires GitHub CLI (gh); install it and run gh auth login')
+    if git('status', '--porcelain'):
+        raise ValueError('--publish requires a clean working tree; commit changes first')
+    remote = git('remote', 'get-url', '--push', 'origin')
+    match = re.fullmatch(r'(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)'
+                         r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', remote)
+    if not match:
+        raise ValueError('--publish requires origin to point to a GitHub repository')
+    repo, tag = match[1], f'v{version}'
+    subprocess.run(['gh', 'auth', 'status', '--hostname', 'github.com'], cwd=ROOT, check=True)
+    if git('tag', '--list', tag):
+        raise ValueError(f'tag {tag} already exists locally; maintainer intervention required')
+    if git('ls-remote', '--tags', 'origin', f'refs/tags/{tag}', f'refs/tags/{tag}^{{}}'):
+        raise ValueError(f'tag {tag} already exists on origin; maintainer intervention required')
+    return repo, tag, git('rev-parse', 'HEAD')
+
+
+def publish_release(output, version, target):
+    """Publish only checked assets; leave failed drafts/tags for the maintainer."""
+    if not cached_release(output, version):
+        raise ValueError('cannot publish an invalid version/SHA256 artifact')
+    assets = [output, Path(str(output) + '.sha256')]
+    report = output.with_suffix('.validation.json')
+    if report.exists():
+        data = json.loads(report.read_text())
+        if (data.get('version'), data.get('archive'), data.get('sha256')) != (
+                version, output.name, sha256(output)):
+            raise ValueError(f'validation record does not match artifact: {report}')
+        assets.append(report)
+    # Recheck after a potentially long build, before any public mutation.
+    if publish_target(version) != target:
+        raise ValueError('publish target changed during build; run again after reviewing changes')
+    repo, tag, commit = target
+    subprocess.run(['git', 'tag', '-a', tag, commit, '-m', f'xapian-scws2 {version}'],
+                   cwd=ROOT, check=True)
+    try:
+        subprocess.run(['git', 'push', 'origin', f'refs/tags/{tag}:refs/tags/{tag}'],
+                       cwd=ROOT, check=True)
+        subprocess.run(['gh', 'release', 'create', tag, *map(str, assets),
+                        '--repo', repo, '--verify-tag', '--draft',
+                        '--title', f'xapian-scws2 {version}',
+                        '--notes', f'SCWS2 integration for Xapian {version}.\n\n'
+                        'Source archive and SHA256 checksum attached.'], cwd=ROOT, check=True)
+        subprocess.run(['gh', 'release', 'edit', tag, '--repo', repo, '--draft=false'],
+                       cwd=ROOT, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        print(f'Publishing interrupted: inspect tag {tag} and any draft release in {repo}; '
+              'nothing is automatically deleted or overwritten.', file=sys.stderr)
+        raise
+    print(f'Published: https://github.com/{repo}/releases/tag/{tag}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version', nargs='?', help='X.Y.Z >= 2.0.0; default: latest official stable release')
     parser.add_argument('--force', action='store_true', help='rebuild even if dist already has this version')
+    parser.add_argument('--publish', action='store_true',
+                        help='build if needed, tag vX.Y.Z and publish assets to GitHub Releases via gh')
     parser.add_argument('--jobs', '-j', type=int, default=min(os.cpu_count() or 1, 8))
     parser.add_argument('--scws2-prefix', type=Path, default=Path('/usr/local/scws2'))
     parser.add_argument('--scws2-source', type=Path, default=ROOT.parent / 'scws2')
@@ -80,9 +143,12 @@ def main():
         version = args.version or latest_version()
         version_tuple(version)
         print(f'Xapian Core {version}', flush=True)
+        target = publish_target(version) if args.publish else None
         output = ROOT / f'dist/xapian-scws2-{version}.tar.gz'
         if not args.force and cached_release(output, version):
             print(f'Using existing release (SHA256 verified): {output}')
+            if args.publish:
+                publish_release(output, version, target)
             return 0
         _, patch = select_patch(version)
         archive, digest = download(version, ROOT / 'research/downloads')
@@ -138,6 +204,8 @@ def main():
         }
         output.with_suffix('.validation.json').write_text(json.dumps(report, indent=2) + '\n')
         print(f'Validated release: {output}\nLogs and build: {work}')
+        if args.publish:
+            publish_release(output, version, target)
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
         print(f'Release failed: {error}', file=sys.stderr)
