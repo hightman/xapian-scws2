@@ -139,3 +139,9 @@ python3 -m unittest discover -s tests -p 'test_release.py' -v
 ```
 
 发行包内安装后检查入口为 `scws2-tests/scripts/check.py`。当前 2.1.0 在 macOS arm64 上通过 55 项整合检查、66 项查询兼容检查及上述上游回归；不代表其他版本、平台或远程后端已验证。
+
+## 许可证
+
+本项目的补丁、脚本和测试采用 GNU GPL 第 2 版或任何后续版本（`GPL-2.0-or-later`），许可证全文见 [COPYING](COPYING)。Xapian 原有代码的版权归各自权利人所有，原有版权及许可声明保持有效。
+
+本项目是独立维护的非官方 Xapian 补丁项目；scws2 核心库及词典不随本项目分发，其许可见各自项目。
