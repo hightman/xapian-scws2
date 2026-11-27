@@ -3,6 +3,9 @@
 import argparse
 import difflib
 from pathlib import Path
+import re
+
+from upstream import version_tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
@@ -18,8 +21,17 @@ FILES = [
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('pristine', type=Path)
 p.add_argument('modified', type=Path)
-p.add_argument('--output', type=Path, default=ROOT / 'patches/xapian-core-2.1.0-scws2.patch')
+p.add_argument('--output', type=Path, help='default: patches/xapian-core-<version>-scws2.patch')
 a = p.parse_args()
+match = re.search(r'AC_INIT\(\[xapian-scws2\],\s*\[([^]]+)\]',
+                  (a.modified / 'configure.ac').read_text())
+if not match:
+    p.error('cannot read the patched source version from configure.ac')
+try:
+    version_tuple(match[1])
+except ValueError as error:
+    p.error(str(error))
+a.output = a.output or ROOT / f'patches/xapian-core-{match[1]}-scws2.patch'
 patch = []
 for name in FILES:
     original, modified = a.pristine / name, a.modified / name

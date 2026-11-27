@@ -1,33 +1,57 @@
 #!/usr/bin/env python3
-"""Verify, patch and regenerate Xapian 2.1.0 sources without overwriting."""
+"""Verify, patch and regenerate a Xapian release without overwriting."""
 import argparse
-import hashlib
+import json
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import tarfile
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-SHA256 = '8e1259586d342e3d12b5e1f772e9185a10f2ba16e541566b5c3c239f71b8aacc'
+from upstream import (ROOT, archive_version, release_patch, select_patch,
+                      sha256, source_url, verify_archive)
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('archive', type=Path)
-p.add_argument('destination', type=Path, nargs='?', default=ROOT / 'build/xapian-scws2-2.1.0')
+p.add_argument('destination', type=Path, nargs='?')
+p.add_argument('--sha256', help='expected archive digest (required for unrecorded releases)')
 a = p.parse_args()
-if hashlib.sha256(a.archive.read_bytes()).hexdigest() != SHA256:
-    p.error('archive SHA256 differs from the researched official release')
-destination = a.destination.resolve()
+try:
+    version = archive_version(a.archive)
+    digest = verify_archive(a.archive, version, a.sha256)
+    base, patch = select_patch(version)
+except (ValueError, OSError) as error:
+    p.error(str(error))
+destination = (a.destination or ROOT / f'build/xapian-scws2-{version}').resolve()
 if destination.exists():
     p.error(f'destination exists: {destination}')
 destination.parent.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory(prefix='xapian-prepare-', dir=destination.parent) as temp:
+# Preserve rejected hunks on failure, including for direct use.
+temp = Path(tempfile.mkdtemp(prefix='xapian-prepare-', dir=destination.parent))
+try:
     with tarfile.open(a.archive) as archive:
         # Python 3.12+ safe extraction; never extract outside the temporary root.
         archive.extractall(temp, filter='data')
-    source = Path(temp) / 'xapian-core-2.1.0'
-    subprocess.run(['patch', '-p1', '-f', '-F0', '-i',
-                    str(ROOT / 'patches/xapian-core-2.1.0-scws2.patch')], cwd=source, check=True)
+    source = temp / f'xapian-core-{version}'
+    match = re.search(r'AC_INIT\(\[xapian-core\],\s*\[([^]]+)\]', (source / 'configure.ac').read_text())
+    if not match or match[1] != version:
+        raise ValueError('archive configure.ac does not match the requested release')
+    adapted = temp / 'integration.patch'
+    adapted.write_text(release_patch(patch, version))
+    print(f'Applying {patch.name} to Xapian {version} (zero fuzz)', flush=True)
+    subprocess.run(['patch', '-p1', '-f', '-F0', '-i', str(adapted)], cwd=source, check=True)
     subprocess.run([sys.executable, str(ROOT / 'scripts/regenerate.py'), str(source)], check=True)
+    (source / 'SCWS2_SOURCE.json').write_text(json.dumps({
+        'version': version, 'source_url': source_url(version), 'source_sha256': digest,
+        'patch': patch.name, 'patch_sha256': sha256(patch),
+        'patch_base_version': '.'.join(map(str, base)),
+    }, indent=2) + '\n')
     shutil.move(str(source), destination)
+except Exception:
+    print(f'Preparation failed; diagnostics retained in {temp}', file=sys.stderr)
+    raise
+else:
+    shutil.rmtree(temp)
 print(destination)
